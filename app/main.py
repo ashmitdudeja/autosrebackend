@@ -1,8 +1,9 @@
 # app/main.py
 """
-ENHANCED: Support for pasted logs with automatic service detection + LLM monitoring + Feedback Learning
+ENHANCED: CloudWatch Log Monitoring + LLM Analysis + Feedback Learning
+Logs are now auto-monitored from CloudWatch — no manual pasting required.
 """
-from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Form
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from contextlib import asynccontextmanager
@@ -19,9 +20,10 @@ from app.schemas import (
 )
 from app.services import IncidentService, MetricsService
 from app.ai_agent import AIAgentService
-from app.tools import LogAnalysisTool
-from app.llm_service import llm_service  # Import LLM service for health checks
-from app.feedback_learning import feedback_service  # Import feedback learning service
+from app.llm_service import llm_service
+from app.feedback_learning import feedback_service
+from app.cloudwatch_monitor import cloudwatch_monitor
+from app.monitor_config import monitor_config
 
 # Setup logger
 logger = logging.getLogger(__name__)
@@ -35,20 +37,36 @@ async def lifespan(app: FastAPI):
     print("🚀 AutoSRE Backend Starting...")
     print("📊 Database initialized")
     print("🤖 AI Agent ready")
-    print("📋 Log parser ready (CloudTrail, JSON, Text)")
     print("🧠 Feedback Learning System - ENABLED")
     if llm_service.enabled:
         print(f"🧠 OpenAI {llm_service.model} - ENABLED")
     else:
         print("⚠️  OpenAI LLM - DISABLED (no API key)")
+
+    # Start CloudWatch monitor if configured
+    if monitor_config.ready:
+        await cloudwatch_monitor.start()
+        print(f"☁️  CloudWatch Monitor - STARTED ({len(monitor_config.log_groups)} log groups)")
+    else:
+        reasons = []
+        if not monitor_config.enabled:
+            reasons.append("disabled")
+        if not monitor_config.aws_configured:
+            reasons.append("no AWS creds")
+        if not monitor_config.log_groups:
+            reasons.append("no log groups")
+        print(f"⚠️  CloudWatch Monitor - NOT STARTED ({', '.join(reasons)})")
+
     yield
+
     # Shutdown
+    await cloudwatch_monitor.stop()
     print("👋 AutoSRE Backend Shutting Down...")
 
 app = FastAPI(
     title="AutoSRE API",
-    description="AI-Powered Incident Resolution System with LLM Analysis & Feedback Learning",
-    version="2.2.0",  # Updated version
+    description="AI-Powered Incident Resolution with CloudWatch Monitoring & Feedback Learning",
+    version="3.0.0",
     lifespan=lifespan
 )
 
@@ -65,26 +83,24 @@ app.add_middleware(
 incident_service = IncidentService()
 ai_service = AIAgentService  # LangGraph agent
 metrics_service = MetricsService()
-log_tool = LogAnalysisTool()
 
 
 @app.get("/")
 async def root():
     return {
-        "message": "AutoSRE API v2.2 - OpenAI GPT-4 Powered Incident Analysis with Feedback Learning",
-        "version": "2.2.0",
+        "message": "AutoSRE API v3.0 - CloudWatch Monitoring + AI Incident Analysis",
+        "version": "3.0.0",
         "status": "operational",
         "llm_enabled": llm_service.enabled,
         "llm_model": llm_service.model if llm_service.enabled else "disabled",
         "feedback_learning_enabled": feedback_service.learning_enabled,
+        "cloudwatch_monitor": cloudwatch_monitor.is_running,
         "features": [
+            "CloudWatch Log Monitoring (auto-detect errors)",
             "OpenAI GPT-4 powered root cause analysis",
             "Intelligent fix recommendations",
             "Human feedback learning system",
             "Re-investigation on rejection with learned constraints",
-            "Automatic service detection from logs",
-            "CloudTrail log support",
-            "Multi-format log parsing (JSON, JSONL, Text)",
             "AI-powered incident analysis"
         ],
         "docs": "/docs"
@@ -93,13 +109,14 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    """Enhanced health check with OpenAI and feedback learning status"""
+    """Health check with CloudWatch monitor, LLM, and feedback learning status"""
     return {
         "status": "healthy",
         "service": "autosre-backend",
         "llm_enabled": llm_service.enabled,
         "llm_model": llm_service.model if llm_service.enabled else "disabled",
-        "feedback_learning_enabled": feedback_service.learning_enabled
+        "feedback_learning_enabled": feedback_service.learning_enabled,
+        "cloudwatch_monitor_running": cloudwatch_monitor.is_running
     }
 
 
@@ -201,114 +218,6 @@ async def create_incident(
     return incident_service.create_incident(db, incident)
 
 
-@app.post("/api/incidents/from-logs", response_model=IncidentResponse)
-async def create_incident_from_logs(
-    title: str = Form(...),
-    raw_logs: str = Form(...),
-    filename: Optional[str] = Form(None),
-    severity: str = Form("high"),
-    description: Optional[str] = Form(None),
-    db: Session = Depends(get_db)
-):
-    """
-    NEW: Create incident from pasted logs with automatic service detection
-    
-    Supports:
-    - CloudTrail JSON
-    - Generic JSONL
-    - Plain text logs
-    
-    Service is automatically detected from logs!
-    """
-    try:
-        # Parse logs and detect service
-        logs, service, confidence, metadata = await log_tool.parse_and_identify(
-            raw_logs, filename
-        )
-        
-        print(f"[API] ✓ Detected service: {service} (confidence: {confidence:.0%})")
-        
-        # Create incident with auto-detected service
-        incident_data = IncidentCreate(
-            title=title,
-            service=service,
-            severity=severity,
-            description=description or f"Service {service} incident detected from logs (confidence: {confidence:.0%})",
-            incident_metadata={
-                "auto_detected": True,
-                "detection_confidence": confidence,
-                "log_count": len(logs),
-                "metadata": metadata,
-                "filename": filename
-            }
-        )
-        
-        incident = incident_service.create_incident(db, incident_data)
-        
-        return incident
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to parse logs: {str(e)}"
-        )
-
-
-@app.post("/api/incidents/from-logs-file", response_model=IncidentResponse)
-async def create_incident_from_log_file(
-    title: str = Form(...),
-    log_file: UploadFile = File(...),
-    severity: str = Form("high"),
-    description: Optional[str] = Form(None),
-    db: Session = Depends(get_db)
-):
-    """
-    NEW: Create incident from uploaded log file
-    
-    Supports:
-    - .json (CloudTrail, generic JSON)
-    - .jsonl (line-by-line JSON)
-    - .log, .txt (plain text logs)
-    """
-    try:
-        # Read file content
-        content = await log_file.read()
-        raw_logs = content.decode('utf-8')
-        
-        # Parse logs and detect service
-        logs, service, confidence, metadata = await log_tool.parse_and_identify(
-            raw_logs, log_file.filename
-        )
-        
-        print(f"[API] ✓ Detected service from file '{log_file.filename}': {service} (confidence: {confidence:.0%})")
-        
-        # Create incident
-        incident_data = IncidentCreate(
-            title=title,
-            service=service,
-            severity=severity,
-            description=description or f"Service {service} incident from uploaded logs (confidence: {confidence:.0%})",
-            incident_metadata={
-                "auto_detected": True,
-                "detection_confidence": confidence,
-                "log_count": len(logs),
-                "metadata": metadata,
-                "filename": log_file.filename,
-                "file_size": len(content)
-            }
-        )
-        
-        incident = incident_service.create_incident(db, incident_data)
-        
-        return incident
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to process log file: {str(e)}"
-        )
-
-
 @app.get("/api/incidents", response_model=List[IncidentResponse])
 async def get_incidents(
     status: Optional[str] = None,
@@ -332,95 +241,28 @@ async def get_incident(incident_id: int, db: Session = Depends(get_db)):
 @app.post("/api/incidents/{incident_id}/analyze", response_model=AnalysisResponse)
 async def analyze_incident(
     incident_id: int,
-    raw_logs: Optional[str] = None,
-    log_filename: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
     """
     Trigger AI analysis for an incident
-    
-    ENHANCED: 
-    - Uses LLM for intelligent root cause analysis
-    - Can optionally provide logs for analysis
-    - Service is auto-detected from logs if not set
-    
-    FIX 5: Block re-analysis - handled in ai_agent.analyze_incident()
+    Uses LLM for intelligent root cause analysis
     """
     incident = incident_service.get_incident(db, incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
-    
-    # This now uses LLM internally!
-    analysis = await ai_service.analyze_incident(
-        db, 
-        incident,
-        raw_logs=raw_logs,
-        log_filename=log_filename
-    )
-    
-    return analysis
 
+    # Fetch raw logs from incident metadata if available
+    raw_logs = None
+    if incident.incident_metadata:
+        raw_logs = incident.incident_metadata.get("raw_logs")
 
-@app.post("/api/incidents/{incident_id}/analyze-with-logs", response_model=AnalysisResponse)
-async def analyze_incident_with_logs(
-    incident_id: int,
-    raw_logs: str = Form(...),
-    log_filename: Optional[str] = Form(None),
-    db: Session = Depends(get_db)
-):
-    """
-    NEW: Analyze incident with pasted logs (uses LLM)
-    
-    This is a convenience endpoint for frontend forms
-    that need to send logs as form data
-    """
-    incident = incident_service.get_incident(db, incident_id)
-    if not incident:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    
     analysis = await ai_service.analyze_incident(
         db,
         incident,
-        raw_logs=raw_logs,
-        log_filename=log_filename
+        raw_logs=raw_logs
     )
-    
+
     return analysis
-
-
-@app.post("/api/incidents/{incident_id}/analyze-with-log-file", response_model=AnalysisResponse)
-async def analyze_incident_with_log_file(
-    incident_id: int,
-    log_file: UploadFile = File(...),
-    db: Session = Depends(get_db)
-):
-    """
-    NEW: Analyze incident with uploaded log file (uses LLM)
-    """
-    incident = incident_service.get_incident(db, incident_id)
-    if not incident:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    
-    try:
-        # Read file
-        content = await log_file.read()
-        raw_logs = content.decode('utf-8')
-        
-        # Analyze with logs (LLM-powered)
-        analysis = await ai_service.analyze_incident(
-            db,
-            incident,
-            raw_logs=raw_logs,
-            log_filename=log_file.filename
-        )
-        
-        return analysis
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to analyze log file: {str(e)}"
-        )
 
 
 @app.put("/api/incidents/{incident_id}/status")
@@ -434,73 +276,6 @@ async def update_incident_status(
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
     return {"success": True, "incident": incident}
-
-
-# ==================== LOG PARSING ENDPOINTS ====================
-
-@app.post("/api/logs/parse")
-async def parse_logs(
-    raw_logs: str = Form(...),
-    filename: Optional[str] = Form(None)
-):
-    """
-    NEW: Parse logs and identify service without creating incident
-    
-    Useful for:
-    - Testing log parsing
-    - Previewing detected service before creating incident
-    - Validating log format
-    """
-    try:
-        logs, service, confidence, metadata = await log_tool.parse_and_identify(
-            raw_logs, filename
-        )
-        
-        return {
-            "success": True,
-            "service": service,
-            "confidence": confidence,
-            "log_count": len(logs),
-            "metadata": metadata,
-            "sample_logs": logs[:5] if len(logs) > 5 else logs
-        }
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to parse logs: {str(e)}"
-        )
-
-
-@app.post("/api/logs/parse-file")
-async def parse_log_file(log_file: UploadFile = File(...)):
-    """
-    NEW: Parse uploaded log file and identify service
-    """
-    try:
-        content = await log_file.read()
-        raw_logs = content.decode('utf-8')
-        
-        logs, service, confidence, metadata = await log_tool.parse_and_identify(
-            raw_logs, log_file.filename
-        )
-        
-        return {
-            "success": True,
-            "filename": log_file.filename,
-            "service": service,
-            "confidence": confidence,
-            "log_count": len(logs),
-            "file_size": len(content),
-            "metadata": metadata,
-            "sample_logs": logs[:5] if len(logs) > 5 else logs
-        }
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to parse log file: {str(e)}"
-        )
 
 
 # ==================== APPROVAL ENDPOINTS WITH FEEDBACK LEARNING ====================
@@ -729,103 +504,86 @@ async def get_incident_metrics(
 async def receive_alert(alert_data: dict, db: Session = Depends(get_db)):
     """
     Receive alerts from monitoring systems
-    FIX 3: Treat alerts as signals, not incidents
-    Many alerts → one incident while it's open
-    
-    ENHANCED: Can include raw_logs in alert payload for auto-detection
+    Treats alerts as signals — many alerts map to one incident while it's open
     """
-    # Check if logs are included in alert
-    raw_logs = alert_data.get("raw_logs")
-    log_filename = alert_data.get("log_filename")
-    
-    # If logs provided, detect service
-    detected_service = None
-    if raw_logs:
-        try:
-            _, detected_service, confidence, _ = await log_tool.parse_and_identify(
-                raw_logs, log_filename
-            )
-            print(f"[Webhook] Auto-detected service from logs: {detected_service} ({confidence:.0%})")
-        except Exception as e:
-            print(f"[Webhook] Failed to parse logs: {e}")
-    
-    # Convert alert to incident data
     incident_data = IncidentCreate(
         title=alert_data.get("title", "Unknown Alert"),
-        service=detected_service or alert_data.get("service", "unknown"),
+        service=alert_data.get("service", "unknown"),
         severity=alert_data.get("severity", "medium"),
         description=alert_data.get("description", ""),
         incident_metadata=alert_data
     )
-    
-    # FIX 3: create_incident will return existing open incident if found
+
     incident = incident_service.create_incident(db, incident_data)
-    
-    # Only trigger auto-analysis if:
-    # 1. Severity is high/critical
-    # 2. Incident status is still "investigating" (not already analyzed)
+
     if incident.severity in ["high", "critical"] and incident.status == "investigating":
         try:
-            # Pass logs if available (will use LLM for analysis!)
-            await ai_service.analyze_incident(
-                db, 
-                incident,
-                raw_logs=raw_logs,
-                log_filename=log_filename
-            )
+            await ai_service.analyze_incident(db, incident)
         except HTTPException as e:
-            # Already analyzed, ignore
             print(f"[Webhook] Incident #{incident.id} already analyzed: {e.detail}")
-    
+
     return {"success": True, "incident_id": incident.id, "service": incident.service}
 
 
-# ==================== DOCUMENTATION ENDPOINTS ====================
+# ==================== CLOUDWATCH MONITOR ENDPOINTS ====================
 
-@app.get("/api/docs/log-formats")
-async def get_supported_log_formats():
+@app.get("/api/cloudwatch/status")
+async def cloudwatch_status():
+    """Get CloudWatch monitor status, config, and stats"""
+    return cloudwatch_monitor.get_status()
+
+
+@app.post("/api/cloudwatch/start")
+async def cloudwatch_start():
+    """Start the CloudWatch log monitor"""
+    if cloudwatch_monitor.is_running:
+        return {"success": False, "message": "Monitor is already running"}
+
+    if not monitor_config.aws_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="AWS credentials not configured. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY."
+        )
+    if not monitor_config.log_groups:
+        raise HTTPException(
+            status_code=400,
+            detail="No log groups configured. Set CLOUDWATCH_LOG_GROUPS env var."
+        )
+
+    monitor_config.enabled = True
+    await cloudwatch_monitor.start()
+    return {"success": True, "message": "CloudWatch monitor started", "status": cloudwatch_monitor.get_status()}
+
+
+@app.post("/api/cloudwatch/stop")
+async def cloudwatch_stop():
+    """Stop the CloudWatch log monitor"""
+    if not cloudwatch_monitor.is_running:
+        return {"success": False, "message": "Monitor is not running"}
+
+    await cloudwatch_monitor.stop()
+    return {"success": True, "message": "CloudWatch monitor stopped"}
+
+
+@app.post("/api/cloudwatch/poll-now")
+async def cloudwatch_poll_now():
     """
-    NEW: Documentation for supported log formats
+    Trigger an immediate poll of all configured log groups.
+    Useful for testing without waiting for the next poll interval.
     """
-    return {
-        "supported_formats": [
-            {
-                "name": "CloudTrail JSON",
-                "description": "AWS CloudTrail log format",
-                "example": {
-                    "Records": [
-                        {
-                            "eventSource": "rds.amazonaws.com",
-                            "eventName": "DescribeDBInstances",
-                            "awsRegion": "us-east-1"
-                        }
-                    ]
-                },
-                "detection": "Reads 'eventSource' field",
-                "confidence": "95%"
-            },
-            {
-                "name": "Generic JSONL",
-                "description": "Line-by-line JSON logs",
-                "example": '{"timestamp": "...", "service": "api-gateway", "message": "..."}',
-                "detection": "Reads 'service', 'logGroup', or 'source' fields",
-                "confidence": "100%"
-            },
-            {
-                "name": "Plain Text",
-                "description": "Unstructured text logs",
-                "example": "[2025-12-29] ERROR - Connection to database failed",
-                "detection": "Keyword matching in content",
-                "confidence": "70-80%"
-            }
-        ],
-        "service_override": "Can manually specify service to override auto-detection",
-        "endpoints": {
-            "parse_only": "/api/logs/parse",
-            "create_incident": "/api/incidents/from-logs",
-            "analyze_with_logs": "/api/incidents/{id}/analyze-with-logs"
-        }
-    }
+    if not monitor_config.aws_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="AWS credentials not configured"
+        )
+    if not monitor_config.log_groups:
+        raise HTTPException(
+            status_code=400,
+            detail="No log groups configured"
+        )
+
+    results = await cloudwatch_monitor.poll_now()
+    return {"success": True, "results": results}
 
 
 if __name__ == "__main__":
